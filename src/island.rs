@@ -20,8 +20,10 @@ mod media_panel;
 mod monitor_panel;
 mod preferences_panel;
 mod utility_panels;
+mod wifi_panel;
 use media_panel::MediaPanel;
 use monitor_panel::MonitorPanel;
+use wifi_panel::SavedWifiPanel;
 
 const SURFACE: u32 = 0x111a20;
 const CARD: u32 = 0x1b2931;
@@ -85,8 +87,7 @@ enum NoticeState {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NoticeAction {
-    OpenFromList(NoticeKey),
-    OpenFromPreview(NoticeKey),
+    Activate(NoticeKey),
     Remove(NoticeKey),
     Clear,
 }
@@ -102,6 +103,9 @@ pub struct Island {
     listener: Option<notifications::Listener>,
     notice_state: NoticeState,
     notices: Vec<notifications::Notice>,
+    notice_arrivals: notifications::NoticeArrivals,
+    notice_tab_pending: bool,
+    notice_tab_temporary: bool,
     notice_busy: bool,
     notice_revision: u64,
     notice_action: Option<NoticeAction>,
@@ -119,6 +123,7 @@ pub struct Island {
     wifi_busy: bool,
     wifi_status: String,
     wifi_error: bool,
+    saved_wifi_window: Option<WindowHandle<SavedWifiPanel>>,
     bluetooth: Option<bluetooth::Snapshot>,
     ble_sessions: HashMap<HSTRING, bluetooth::Connection>,
     bluetooth_loading: bool,
@@ -154,6 +159,7 @@ mod tab_tests {
 impl Island {
     fn tab_visible(&self, tab: Tab) -> bool {
         self.preferences.visible_tabs & tab.bit() != 0
+            || (tab == Tab::Notices && self.notice_tab_temporary)
     }
 
     fn visible_tabs(&self) -> impl Iterator<Item = Tab> + '_ {
@@ -197,11 +203,15 @@ impl Island {
             return;
         }
         let now = Instant::now();
-        self.tab_slide = self.preferences.animate.then(|| TabSlide {
-            from: self.tab_position(now),
-            to,
-            started: now,
-        });
+        self.tab_slide =
+            (self.preferences.animate && !self.notice_tab_temporary).then(|| TabSlide {
+                from: self.tab_position(now),
+                to,
+                started: now,
+            });
+        if tab != Tab::Notices {
+            self.notice_tab_temporary = false;
+        }
         self.tab = tab;
         self.media.dragging = false;
         match tab {
@@ -373,6 +383,7 @@ impl Island {
                         }
                         redraw = true;
                     }
+                    view.show_arriving_notices(cx);
                     if view
                         .tab_slide
                         .as_ref()
@@ -409,11 +420,13 @@ impl Island {
                         view.apply_wifi(event);
                         redraw = true;
                     }
-                    let changed = view
-                        .listener
-                        .as_ref()
-                        .is_some_and(|listener| listener.take_change());
-                    if changed || now >= notice_tick {
+                    if !view.notice_busy
+                        && (view
+                            .listener
+                            .as_ref()
+                            .is_some_and(|listener| listener.take_change())
+                            || now >= notice_tick)
+                    {
                         notice_tick = now + Duration::from_secs(3);
                         view.refresh_notices(cx);
                     }
@@ -485,6 +498,9 @@ impl Island {
             listener,
             notice_state,
             notices: Vec::new(),
+            notice_arrivals: notifications::NoticeArrivals::default(),
+            notice_tab_pending: false,
+            notice_tab_temporary: false,
             notice_busy: false,
             notice_revision: 0,
             notice_action: None,
@@ -502,6 +518,7 @@ impl Island {
             wifi_busy: false,
             wifi_status: "正在读取可用网络…".into(),
             wifi_error: false,
+            saved_wifi_window: None,
             bluetooth: None,
             ble_sessions: HashMap::new(),
             bluetooth_loading: false,
@@ -553,8 +570,12 @@ impl Island {
                 }
                 match result {
                     Ok(notices) => {
+                        view.notice_tab_pending |= view
+                            .notice_arrivals
+                            .update(notices.iter().map(|notice| notice.key));
                         view.notices = notices;
                         view.notice_state = NoticeState::Active;
+                        view.show_arriving_notices(cx);
                     }
                     Err(error) => {
                         view.notices.clear();
@@ -567,20 +588,69 @@ impl Island {
         .detach();
     }
 
+    fn show_arriving_notices(&mut self, cx: &mut Context<Self>) {
+        if !self.notice_tab_pending || self.dragging_files {
+            return;
+        }
+        self.notice_tab_pending = false;
+        if self.notices.is_empty() {
+            return;
+        }
+        self.preferences_open = false;
+        self.notice_tab_temporary = self.preferences.visible_tabs & Tab::Notices.bit() == 0;
+        self.select_tab(Tab::Notices, cx);
+        cx.notify();
+    }
+
+    fn open_notice_in_center(&mut self, key: NoticeKey, cx: &mut Context<Self>) {
+        if self.notice_action.is_some() || !matches!(self.notice_state, NoticeState::Active) {
+            return;
+        }
+        let Some(notice) = self
+            .notices
+            .iter()
+            .find(|notice| notice.key == key)
+            .cloned()
+        else {
+            return;
+        };
+        if let Err(error) = notifications::open_notification_center() {
+            self.notice_error = Some(format!("无法打开 Windows 通知中心 · {error}"));
+            cx.notify();
+            return;
+        }
+        self.notice_error = None;
+        self.collapse_after_launch = true;
+        self.notice_action = Some(NoticeAction::Activate(key));
+        cx.notify();
+        let deadline = Instant::now() + Duration::from_millis(1400);
+        cx.spawn(async move |this, cx| {
+            let invoked = cx
+                .background_executor()
+                .spawn(async move { notifications::activate_in_center(&notice, deadline) })
+                .await
+                .unwrap_or(false);
+            let _ = this.update(cx, |view, cx| {
+                view.notice_action = None;
+                if invoked {
+                    view.refresh_notices(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn apply_notice_action(&mut self, action: NoticeAction, cx: &mut Context<Self>) {
         if self.notice_action.is_some() || !matches!(self.notice_state, NoticeState::Active) {
             return;
         }
-        let (key, app_id) = match action {
-            NoticeAction::OpenFromList(key)
-            | NoticeAction::OpenFromPreview(key)
-            | NoticeAction::Remove(key) => {
-                let Some(notice) = self.notices.iter().find(|notice| notice.key == key) else {
-                    return;
-                };
-                (Some(key), notice.app_id.clone())
+        let key = match action {
+            NoticeAction::Remove(key) if self.notices.iter().any(|notice| notice.key == key) => {
+                Some(key)
             }
-            NoticeAction::Clear => (None, None),
+            NoticeAction::Activate(_) | NoticeAction::Remove(_) => return,
+            NoticeAction::Clear => None,
         };
         self.notice_action = Some(action);
         self.notice_error = None;
@@ -591,35 +661,6 @@ impl Island {
         };
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let from_list = matches!(action, NoticeAction::OpenFromList(_));
-            let launch = if from_list
-                || (matches!(action, NoticeAction::OpenFromPreview(_)) && app_id.is_some())
-            {
-                Some(
-                    cx.background_executor()
-                        .spawn(async move {
-                            let Some(app_id) = app_id else {
-                                anyhow::bail!("这条通知没有可打开的来源应用");
-                            };
-                            notifications::open_app(&app_id)
-                        })
-                        .await,
-                )
-            } else {
-                None
-            };
-            let launch_error = launch
-                .as_ref()
-                .and_then(|result| result.as_ref().err())
-                .map(|error| format!("打开应用失败 · {error}"));
-            if from_list && launch_error.is_some() {
-                let _ = this.update(cx, |view, cx| {
-                    view.notice_action = None;
-                    view.notice_error = launch_error;
-                    cx.notify();
-                });
-                return;
-            }
             let keys_to_remove = clear_keys.clone();
             let removal = cx
                 .background_executor()
@@ -632,7 +673,6 @@ impl Island {
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.notice_action = None;
-                view.notice_error = launch_error;
                 match removal {
                     Ok(()) => {
                         view.notice_revision += 1;
@@ -642,14 +682,9 @@ impl Island {
                                 .notices
                                 .retain(|notice| !clear_keys.contains(&notice.key)),
                         }
-                        view.collapse_after_launch |= launch.is_some_and(|result| result.is_ok());
                     }
                     Err(error) => {
-                        let message = format!("删除通知失败 · {error}");
-                        view.notice_error = Some(match view.notice_error.take() {
-                            Some(previous) => format!("{previous}\n{message}"),
-                            None => message,
-                        });
+                        view.notice_error = Some(format!("删除通知失败 · {error}"));
                     }
                 }
                 view.refresh_notices(cx);
@@ -1013,7 +1048,7 @@ impl Island {
                 card.cursor_pointer()
                     .hover(|style| style.bg(rgb(BORDER)))
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        view.apply_notice_action(NoticeAction::OpenFromList(key), cx);
+                        view.open_notice_in_center(key, cx);
                     }))
             })
             .child(
@@ -1043,32 +1078,23 @@ impl Island {
                     }),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .justify_end()
-                    .when(
-                        self.notice_action == Some(NoticeAction::OpenFromList(key)),
-                        |row| row.child(div().text_xs().text_color(rgb(MUTED)).child("正在打开…")),
+                div().flex().items_center().gap_2().justify_end().child(
+                    action(
+                        ("notice-remove", id),
+                        if self.notice_action == Some(NoticeAction::Remove(key)) {
+                            "正在删除…"
+                        } else {
+                            "删除"
+                        },
+                        busy,
                     )
-                    .child(
-                        action(
-                            ("notice-remove", id),
-                            if self.notice_action == Some(NoticeAction::Remove(key)) {
-                                "正在删除…"
-                            } else {
-                                "删除"
-                            },
-                            busy,
-                        )
-                        .when(!busy, |button| {
-                            button.on_click(cx.listener(move |view, _, _, cx| {
-                                cx.stop_propagation();
-                                view.apply_notice_action(NoticeAction::Remove(key), cx);
-                            }))
-                        }),
-                    ),
+                    .when(!busy, |button| {
+                        button.on_click(cx.listener(move |view, _, _, cx| {
+                            cx.stop_propagation();
+                            view.apply_notice_action(NoticeAction::Remove(key), cx);
+                        }))
+                    }),
+                ),
             )
     }
 
@@ -1089,6 +1115,11 @@ impl Island {
                             .flex()
                             .gap_2()
                             .items_center()
+                            .child(
+                                action("saved-wifi", "已存密码", false).on_click(
+                                    cx.listener(|view, _, _, cx| view.open_saved_wifi(cx)),
+                                ),
+                            )
                             .child(
                                 action("wifi-settings", "网络设置", false)
                                     .on_click(|_, _, _| open_settings("ms-settings:network-wifi")),
@@ -1433,7 +1464,7 @@ impl Render for Island {
                                     div()
                                         .text_xs()
                                         .text_color(rgb(MUTED))
-                                        .child("同步删除 Windows 通知中心的通知"),
+                                        .child("点击通知打开原始内容"),
                                 )
                                 .child(
                                     action(
@@ -1508,7 +1539,7 @@ impl Render for Island {
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(CARD)))
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                view.apply_notice_action(NoticeAction::OpenFromPreview(key), cx);
+                                view.open_notice_in_center(key, cx);
                             }))
                     })
                     .child(
@@ -1516,15 +1547,11 @@ impl Render for Island {
                             .flex_shrink_0()
                             .text_xs()
                             .text_color(rgb(if busy { MUTED } else { ACCENT }))
-                            .child(
-                                if self.notice_action == Some(NoticeAction::OpenFromPreview(key)) {
-                                    "处理中…"
-                                } else if notice.app_id.is_some() {
-                                    "打开并删除"
-                                } else {
-                                    "删除"
-                                },
-                            ),
+                            .child(if self.notice_action == Some(NoticeAction::Activate(key)) {
+                                "正在打开…"
+                            } else {
+                                "打开"
+                            }),
                     )
                     .into_any_element()
             }

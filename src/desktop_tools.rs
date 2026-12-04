@@ -14,7 +14,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{GlobalFree, HANDLE, HWND},
+        Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND},
         System::{
             DataExchange::{
                 CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
@@ -22,7 +22,7 @@ use windows::{
                 SetClipboardData,
             },
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
-            Ole::CF_HDROP,
+            Ole::{CF_HDROP, CF_UNICODETEXT},
         },
         UI::{
             Shell::{DROPFILES, ShellExecuteW},
@@ -33,6 +33,8 @@ use windows::{
 };
 
 pub mod file_drag;
+
+const EXCLUDE_FROM_CLIPBOARD_HISTORY: PCWSTR = w!("ExcludeClipboardContentFromMonitorProcessing");
 
 pub struct ClipboardThumbnail;
 
@@ -233,13 +235,13 @@ impl Drop for ClipboardGuard {
 fn clipboard_history_allowed() -> Option<bool> {
     let _clipboard = ClipboardGuard::open(None).ok()?;
     unsafe {
-        let excluded = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+        let excluded = RegisterClipboardFormatW(EXCLUDE_FROM_CLIPBOARD_HISTORY);
         if excluded != 0 && IsClipboardFormatAvailable(excluded).is_ok() {
             return Some(false);
         }
         let included = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
         if included != 0 && IsClipboardFormatAvailable(included).is_ok() {
-            let data = windows::Win32::Foundation::HGLOBAL(GetClipboardData(included).ok()?.0);
+            let data = HGLOBAL(GetClipboardData(included).ok()?.0);
             if GlobalSize(data) >= 4 {
                 let value = GlobalLock(data);
                 if !value.is_null() {
@@ -251,6 +253,52 @@ fn clipboard_history_allowed() -> Option<bool> {
         }
     }
     Some(true)
+}
+
+pub fn copy_private_text(text: &str, window: &Window) -> Result<()> {
+    let owner = window_handle(window)?;
+    let exclusion = unsafe { RegisterClipboardFormatW(EXCLUDE_FROM_CLIPBOARD_HISTORY) };
+    if exclusion == 0 {
+        bail!("无法注册剪贴板历史排除格式");
+    }
+    let text: Vec<_> = text.encode_utf16().chain([0]).collect();
+    let data = ClipboardMemory::new(&text)?;
+    let marker = ClipboardMemory::new(&[0])?;
+    let _clipboard = ClipboardGuard::open(Some(owner)).context("无法打开剪贴板")?;
+    unsafe { EmptyClipboard()? };
+    // Register the exclusion before publishing the password.
+    marker.publish(exclusion)?;
+    data.publish(CF_UNICODETEXT.0 as u32)?;
+    Ok(())
+}
+
+struct ClipboardMemory(HGLOBAL);
+
+impl ClipboardMemory {
+    fn new(data: &[u16]) -> Result<Self> {
+        let memory = Self(unsafe { GlobalAlloc(GMEM_MOVEABLE, size_of_val(data))? });
+        let dest = unsafe { GlobalLock(memory.0) }.cast::<u16>();
+        if dest.is_null() {
+            bail!("无法锁定剪贴板内存");
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(data.as_ptr(), dest, data.len());
+            let _ = GlobalUnlock(memory.0);
+        }
+        Ok(memory)
+    }
+
+    fn publish(self, format: u32) -> Result<()> {
+        unsafe { SetClipboardData(format, Some(HANDLE(self.0.0)))? };
+        std::mem::forget(self);
+        Ok(())
+    }
+}
+
+impl Drop for ClipboardMemory {
+    fn drop(&mut self) {
+        let _ = unsafe { GlobalFree(Some(self.0)) };
+    }
 }
 
 fn copy_files(paths: &[PathBuf], window: &Window) -> Result<()> {

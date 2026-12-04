@@ -16,6 +16,9 @@ impl Island {
                 if self.preferences.visible_tabs != next.visible_tabs {
                     self.tab_slide = None;
                 }
+                if (self.preferences.visible_tabs ^ next.visible_tabs) & Tab::Notices.bit() != 0 {
+                    self.notice_tab_temporary = false;
+                }
                 self.preferences = next;
                 self.clipboard.items.truncate(next.clipboard_max_items);
                 self.preferences_error = None;
@@ -112,9 +115,12 @@ impl Island {
                             .gap_1()
                             .children(Tab::ALL.into_iter().map(|tab| {
                                 action(("tab-visible", tab as usize), tab.name(), false)
-                                    .when(self.tab_visible(tab), |button| {
-                                        button.border_color(rgb(ACCENT)).text_color(rgb(ACCENT))
-                                    })
+                                    .when(
+                                        self.preferences.visible_tabs & tab.bit() != 0,
+                                        |button| {
+                                            button.border_color(rgb(ACCENT)).text_color(rgb(ACCENT))
+                                        },
+                                    )
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         let mut next = view.preferences;
                                         next.visible_tabs ^= tab.bit();

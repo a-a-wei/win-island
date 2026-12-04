@@ -1,7 +1,11 @@
-use anyhow::{Context, Result, bail};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use anyhow::{Result, bail};
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
 use windows::{
     Foundation::TypedEventHandler,
@@ -9,29 +13,24 @@ use windows::{
         KnownNotificationBindings, Management::UserNotificationListener, NotificationKinds,
         UserNotification,
     },
+    Wdk::System::SystemServices::RtlGetVersion,
     Win32::{
-        Foundation::{E_POINTER, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_FOUND, PROPERTYKEY},
+        Foundation::{E_POINTER, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_FOUND},
         Storage::Packaging::Appx::GetCurrentPackageFullName,
-        System::{
-            Com::{CoTaskMemFree, IBindCtx},
-            WinRT::{RO_INIT_MULTITHREADED, RO_INIT_SINGLETHREADED},
-        },
-        UI::{
-            Shell::{
-                BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellItem2,
-                KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI, SEE_MASK_IDLIST, SEE_MASK_NOASYNC,
-                SHELLEXECUTEINFOW, SHGetIDListFromObject, SHGetKnownFolderItem,
-                SIGDN_PARENTRELATIVEPARSING, ShellExecuteExW,
-            },
-            WindowsAndMessaging::SW_SHOWNORMAL,
+        System::{SystemInformation::OSVERSIONINFOW, WinRT::RO_INIT_MULTITHREADED},
+        UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+            KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_A, VK_CONTROL, VK_LWIN, VK_MENU, VK_N,
+            VK_RWIN, VK_SHIFT,
         },
     },
-    core::{GUID, HSTRING, Interface},
 };
+
+mod activation;
 
 pub use windows::UI::Notifications::Management::UserNotificationListenerAccessStatus as Access;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NoticeKey {
     pub id: u32,
     pub created: i64,
@@ -41,9 +40,23 @@ pub struct NoticeKey {
 pub struct Notice {
     pub key: NoticeKey,
     pub app: String,
-    pub app_id: Option<HSTRING>,
     pub title: String,
     pub body: String,
+}
+
+#[derive(Default)]
+pub struct NoticeArrivals(Option<HashSet<NoticeKey>>);
+
+impl NoticeArrivals {
+    pub fn update(&mut self, keys: impl IntoIterator<Item = NoticeKey>) -> bool {
+        let current: HashSet<_> = keys.into_iter().collect();
+        let has_new = self
+            .0
+            .as_ref()
+            .is_some_and(|previous| !current.is_subset(previous));
+        self.0 = Some(current);
+        has_new
+    }
 }
 
 pub struct Listener {
@@ -165,58 +178,81 @@ fn check_access(handle: &UserNotificationListener) -> Result<()> {
     Ok(())
 }
 
-pub fn open_app(app_id: &HSTRING) -> Result<()> {
-    // Some Shell verbs require an STA. This runs on a background worker.
-    let _apartment = crate::Apartment::enter(RO_INIT_SINGLETHREADED)?;
-    unsafe {
-        let folder =
-            SHGetKnownFolderItem::<IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)
-                .context("无法访问 Windows 应用列表")?;
-        let apps =
-            folder.BindToHandler::<_, IEnumShellItems>(None::<&IBindCtx>, &BHID_EnumItems)?;
-        loop {
-            let mut next = [None];
-            apps.Next(&mut next, None)?;
-            let [Some(item)] = next else {
-                bail!("Windows 应用列表中找不到该通知的来源应用");
-            };
-            if !matches_app_id(&item, app_id) {
-                continue;
-            }
-            let pidl = SHGetIDListFromObject(&item)?;
-            let mut launch = SHELLEXECUTEINFOW {
-                cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-                fMask: SEE_MASK_IDLIST | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-                lpIDList: pidl.cast(),
-                nShow: SW_SHOWNORMAL.0,
-                ..Default::default()
-            };
-            let result = ShellExecuteExW(&mut launch);
-            CoTaskMemFree(Some(pidl.cast()));
-            return result.context("Windows 无法启动该应用");
-        }
+pub fn open_notification_center() -> Result<()> {
+    // The listener cannot invoke a toast. Its original actions stay in the Shell.
+    let mut version = OSVERSIONINFOW {
+        dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    unsafe { RtlGetVersion(&mut version) }.ok()?;
+    let shortcut = if version.dwBuildNumber >= 22000 {
+        VK_N
+    } else {
+        VK_A
+    };
+    if [VK_LWIN, VK_RWIN, VK_CONTROL, VK_MENU, VK_SHIFT, shortcut]
+        .into_iter()
+        .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
+    {
+        bail!("请松开键盘按键后重试");
     }
+    let event = |key: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let input = [
+        event(VK_LWIN, KEYBD_EVENT_FLAGS(0)),
+        event(shortcut, KEYBD_EVENT_FLAGS(0)),
+        event(shortcut, KEYEVENTF_KEYUP),
+        event(VK_LWIN, KEYEVENTF_KEYUP),
+    ];
+    let size = size_of::<INPUT>() as i32;
+    let sent = unsafe { SendInput(&input, size) };
+    if sent != input.len() as u32 {
+        match sent {
+            1 | 3 => unsafe { SendInput(&input[3..], size) },
+            2 => unsafe { SendInput(&input[2..], size) },
+            _ => 0,
+        };
+        bail!("Windows 未接受通知中心快捷键");
+    }
+    Ok(())
 }
 
-fn matches_app_id(item: &IShellItem, app_id: &HSTRING) -> bool {
-    // PKEY_AppUserModel_ID, used when the Shell parsing name differs.
-    const APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
-        fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
-        pid: 5,
-    };
-    unsafe {
-        let matches = |candidate: windows::core::PWSTR| {
-            let matches = !candidate.is_null() && candidate.as_wide() == &**app_id;
-            CoTaskMemFree(Some(candidate.0.cast()));
-            matches
-        };
-        item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING)
-            .is_ok_and(matches)
-            || item
-                .cast::<IShellItem2>()
-                .and_then(|item| item.GetString(&APP_USER_MODEL_ID))
-                .is_ok_and(matches)
+pub fn activate_in_center(notice: &Notice, deadline: Instant) -> Result<bool> {
+    let _apartment = crate::Apartment::enter(RO_INIT_MULTITHREADED)?;
+    let handle = UserNotificationListener::Current()?;
+    let current = pollster::block_on(read(&handle))?;
+    if !is_unique_notice(notice, &current) {
+        return Ok(false);
     }
+    activation::invoke_in_center(notice, deadline)
+}
+
+fn is_unique_notice(notice: &Notice, current: &[Notice]) -> bool {
+    let body = notice.body.trim();
+    let mut matches = current.iter().filter(|entry| {
+        entry.app.trim() == notice.app.trim()
+            && entry.title.trim() == notice.title.trim()
+            // The native row can show just the main content and omit a secondary text field.
+            && (body.is_empty()
+                || entry.body.trim() == body
+                || entry
+                    .body
+                    .trim()
+                    .strip_prefix(body)
+                    .is_some_and(|rest| rest.starts_with(" · ")))
+    });
+    matches
+        .next()
+        .is_some_and(|entry| entry.key == notice.key && entry.body.trim() == body)
+        && matches.next().is_none()
 }
 
 fn parse(item: &UserNotification) -> Result<Notice> {
@@ -242,9 +278,6 @@ fn parse(item: &UserNotification) -> Result<Notice> {
             .and_then(|info| info.DisplayInfo().ok())
             .and_then(|info| info.DisplayName().ok())
             .map_or_else(|| "Windows".into(), |name| name.to_string_lossy()),
-        app_id: app_info
-            .and_then(|info| info.AppUserModelId().ok())
-            .filter(|id| !id.is_empty()),
         title: text.next().unwrap_or_else(|| "新通知".into()),
         body: text.collect::<Vec<_>>().join(" · "),
     })
@@ -253,4 +286,45 @@ fn parse(item: &UserNotification) -> Result<Notice> {
 pub fn has_package_identity() -> bool {
     let mut length = 0;
     unsafe { GetCurrentPackageFullName(&mut length, None) == ERROR_INSUFFICIENT_BUFFER }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activation_requires_one_matching_notification_with_the_original_key() {
+        let notice = Notice {
+            key: NoticeKey { id: 1, created: 1 },
+            app: "Calendar".into(),
+            title: "Meeting".into(),
+            body: "Design review".into(),
+        };
+        let mut replacement = notice.clone();
+        replacement.key.created = 2;
+        assert!(is_unique_notice(&notice, std::slice::from_ref(&notice)));
+        assert!(!is_unique_notice(
+            &notice,
+            std::slice::from_ref(&replacement)
+        ));
+        assert!(!is_unique_notice(
+            &notice,
+            &[notice.clone(), replacement.clone()]
+        ));
+        replacement.body.push_str(" · Room 2");
+        assert!(!is_unique_notice(&notice, &[notice.clone(), replacement]));
+    }
+
+    #[test]
+    fn only_additions_after_the_first_snapshot_count_as_new_notices() {
+        let first = NoticeKey { id: 1, created: 1 };
+        let second = NoticeKey { id: 2, created: 2 };
+        let reused_id = NoticeKey { id: 1, created: 3 };
+        let mut arrivals = NoticeArrivals::default();
+        assert!(!arrivals.update([first, second]));
+        assert!(!arrivals.update([second, first]));
+        assert!(!arrivals.update([second]));
+        assert!(arrivals.update([second, reused_id]));
+        assert!(!arrivals.update([second, reused_id]));
+    }
 }

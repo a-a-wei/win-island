@@ -16,8 +16,27 @@ use windows::{
             WiFi::*,
         },
     },
-    core::{GUID, PCWSTR},
+    core::{GUID, PCWSTR, PWSTR},
 };
+
+#[derive(PartialEq, Eq)]
+pub enum SavedPassword {
+    SharedKey(String),
+    Protected,
+    NoSharedKey,
+    Unavailable,
+}
+
+#[derive(PartialEq, Eq)]
+pub struct SavedNetwork {
+    pub name: String,
+    pub password: SavedPassword,
+}
+
+pub struct SavedNetworks {
+    pub entries: Vec<SavedNetwork>,
+    pub incomplete: bool,
+}
 
 #[derive(Clone)]
 pub struct Network {
@@ -278,9 +297,110 @@ impl WlanMemory<WLAN_AVAILABLE_NETWORK_LIST> {
     }
 }
 
+impl WlanMemory<WLAN_PROFILE_INFO_LIST> {
+    fn entries(&self) -> &[WLAN_PROFILE_INFO] {
+        let list = self.0.as_ptr();
+        unsafe {
+            slice::from_raw_parts(
+                ptr::addr_of!((*list).ProfileInfo).cast(),
+                (*list).dwNumberOfItems as usize,
+            )
+        }
+    }
+}
+
 impl<T> Drop for WlanMemory<T> {
     fn drop(&mut self) {
         unsafe { WlanFreeMemory(self.0.as_ptr().cast()) };
+    }
+}
+
+pub fn saved_networks() -> Result<SavedNetworks> {
+    let client = Client::open()?;
+    let interfaces = client.interfaces()?;
+    if interfaces.entries().is_empty() {
+        bail!("未找到可用的 Wi‑Fi 网卡");
+    }
+    let mut entries = Vec::new();
+    let mut readable_adapter = false;
+    let mut adapter_error = None;
+    for adapter in interfaces.entries() {
+        let id = &adapter.InterfaceGuid;
+        let mut list = ptr::null_mut();
+        let result = check(unsafe { WlanGetProfileList(client.0, id, None, &mut list) })
+            .and_then(|()| WlanMemory::new(list));
+        match result {
+            Ok(list) => {
+                readable_adapter = true;
+                for profile in list.entries() {
+                    let entry = SavedNetwork {
+                        name: wide_name(&profile.strProfileName),
+                        password: saved_password(&client, id, profile)
+                            .unwrap_or(SavedPassword::Unavailable),
+                    };
+                    if !entries.contains(&entry) {
+                        entries.push(entry);
+                    }
+                }
+            }
+            Err(error) => adapter_error = Some(error),
+        }
+    }
+    if !readable_adapter && let Some(error) = adapter_error {
+        return Err(error.context("无法读取 Windows 保存的 Wi‑Fi 配置"));
+    }
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(SavedNetworks {
+        entries,
+        incomplete: adapter_error.is_some(),
+    })
+}
+
+fn saved_password(
+    client: &Client,
+    adapter: &GUID,
+    profile: &WLAN_PROFILE_INFO,
+) -> Result<SavedPassword> {
+    let mut xml = PWSTR::null();
+    let mut flags = WLAN_PROFILE_GET_PLAINTEXT_KEY;
+    check(unsafe {
+        WlanGetProfile(
+            client.0,
+            adapter,
+            PCWSTR(profile.strProfileName.as_ptr()),
+            None,
+            &mut xml,
+            Some(&mut flags),
+            None,
+        )
+    })?;
+    let xml = WlanMemory::new(xml.0)?;
+    let xml = unsafe { PCWSTR(xml.0.as_ptr()).to_string()? };
+    parse_saved_password(&xml)
+}
+
+fn parse_saved_password(xml: &str) -> Result<SavedPassword> {
+    let document = roxmltree::Document::parse(xml)?;
+    let shared_key = ["MSM", "security", "sharedKey"]
+        .into_iter()
+        .try_fold(document.root_element(), |node, name| {
+            node.children().find(|child| child.has_tag_name(name))
+        });
+    let Some(key) = shared_key else {
+        return Ok(SavedPassword::NoSharedKey);
+    };
+    let text = |name| {
+        key.children()
+            .find(|child| child.has_tag_name(name))?
+            .text()
+    };
+    if matches!(text("protected").map(str::trim), Some("false" | "0")) {
+        Ok(text("keyMaterial")
+            .filter(|value| !value.is_empty())
+            .map(|value| SavedPassword::SharedKey(value.to_owned()))
+            .unwrap_or(SavedPassword::Unavailable))
+    } else {
+        Ok(SavedPassword::Protected)
     }
 }
 
@@ -440,4 +560,38 @@ fn wide_name(name: &[u16]) -> String {
 fn check(status: u32) -> Result<()> {
     WIN32_ERROR(status).ok()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_wifi_password_decodes_plaintext_and_its_xml_escapes() {
+        let xml = r#"<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+            <MSM><security><sharedKey>
+                <protected>false</protected><keyMaterial>demo&amp;&lt;wifi&gt;</keyMaterial>
+            </sharedKey></security></MSM>
+        </WLANProfile>"#;
+        assert!(matches!(
+            parse_saved_password(xml).unwrap(),
+            SavedPassword::SharedKey(key) if key == "demo&<wifi>"
+        ));
+    }
+
+    #[test]
+    fn saved_wifi_profiles_distinguish_protected_and_missing_shared_keys() {
+        let protected = "<WLANProfile><MSM><security><sharedKey>
+            <protected>true</protected><keyMaterial>DEADBEEF</keyMaterial>
+            </sharedKey></security></MSM></WLANProfile>";
+        let open = "<WLANProfile><MSM><security /></MSM></WLANProfile>";
+        assert!(matches!(
+            parse_saved_password(protected).unwrap(),
+            SavedPassword::Protected
+        ));
+        assert!(matches!(
+            parse_saved_password(open).unwrap(),
+            SavedPassword::NoSharedKey
+        ));
+    }
 }

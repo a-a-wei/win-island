@@ -6079,7 +6079,7 @@ dependencies = [
 
 [[package]]
 name = "win-island"
-version = "0.7.2"
+version = "0.7.5"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -6087,6 +6087,7 @@ dependencies = [
  "image",
  "pollster",
  "raw-window-handle",
+ "roxmltree 0.21.2",
  "serde",
  "serde_json",
  "smol",
